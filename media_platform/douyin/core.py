@@ -28,6 +28,7 @@ from playwright.async_api import (
     BrowserType,
     Page,
     Playwright,
+    TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
 
@@ -121,7 +122,7 @@ class DouYinCrawler(AbstractCrawler):
                 self.browser_runtime.release()
 
     async def _start(self) -> None:
-        if config.DY_REQUEST_MODE == "browser" and config.CRAWLER_TYPE in ("search", "creator"):
+        if config.DY_REQUEST_MODE == "browser" and config.CRAWLER_TYPE in ("search", "creator", "detail"):
             # CDP Chrome survives Playwright disconnection on an actionable error.
             config.ENABLE_CDP_MODE = True
             config.HEADLESS = config.CDP_HEADLESS = False
@@ -161,7 +162,17 @@ class DouYinCrawler(AbstractCrawler):
             self.context_page = next((p for p in pages if p.url.startswith('https://www.douyin.com/')), None)
             if self.context_page is None:
                 self.context_page = await self.browser_context.new_page()
-                await self.context_page.goto(self.index_url)
+                # Douyin homepage often never fires 'load'; DOM ready is enough for cookies/API.
+                try:
+                    await self.context_page.goto(
+                        self.index_url,
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                    )
+                except PlaywrightTimeoutError:
+                    utils.logger.warning(
+                        "[DouYinCrawler] 抖音首页导航超时；页面可能已可用，继续执行"
+                    )
             if hasattr(self.context_page, 'bring_to_front'):
                 await self.context_page.bring_to_front()
 
@@ -464,7 +475,7 @@ class DouYinCrawler(AbstractCrawler):
         使用CDP模式启动浏览器
         """
         try:
-            if config.DY_REQUEST_MODE == 'browser' and config.CRAWLER_TYPE in ('search', 'creator', 'verify', 'login'):
+            if config.DY_REQUEST_MODE == 'browser' and config.CRAWLER_TYPE in ('search', 'creator', 'detail', 'verify', 'login'):
                 from .runtime import DouyinBrowserRuntime
                 self.browser_runtime = DouyinBrowserRuntime()
                 self.cdp_manager = await self.browser_runtime.connect(playwright)

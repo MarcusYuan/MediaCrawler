@@ -280,3 +280,55 @@ async def test_machine_handoff_does_not_read_stdin(monkeypatch):
         raise AssertionError('must not read stdin')
     monkeypatch.setattr('builtins.input', forbidden)
     assert not await DouYinCrawler()._manual_handoff(DataFetchError('verification', code='verify_required'))
+
+
+@pytest.mark.asyncio
+async def test_index_goto_uses_domcontentloaded_and_tolerates_timeout(monkeypatch):
+    """Homepage load event often never fires; timeout must not abort detail startup."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+    import config
+    import media_platform.douyin.core as core
+    from media_platform.douyin import session_store
+
+    goto_kwargs = {}
+
+    async def goto(url, **kwargs):
+        goto_kwargs.update(kwargs)
+        raise PlaywrightTimeoutError('Timeout 30000ms exceeded.')
+
+    page = SimpleNamespace(
+        goto=goto,
+        bring_to_front=AsyncMock(),
+        url='about:blank',
+        evaluate=AsyncMock(return_value='UA'),
+    )
+    context = SimpleNamespace(pages=[], new_page=AsyncMock(return_value=page))
+
+    @asynccontextmanager
+    async def playwright():
+        yield SimpleNamespace()
+
+    crawler = core.DouYinCrawler()
+    monkeypatch.setattr(core, 'async_playwright', playwright)
+    monkeypatch.setattr(config, 'ENABLE_IP_PROXY', False)
+    monkeypatch.setattr(config, 'ENABLE_CDP_MODE', True)
+    monkeypatch.setattr(config, 'DY_REQUEST_MODE', 'browser')
+    monkeypatch.setattr(config, 'CRAWLER_TYPE', 'detail')
+    monkeypatch.setattr(config, 'DY_SPECIFIED_ID_LIST', [])
+    monkeypatch.setattr(crawler, 'launch_browser_with_cdp', AsyncMock(return_value=context))
+    monkeypatch.setattr(
+        crawler,
+        'create_douyin_client',
+        AsyncMock(return_value=SimpleNamespace(pong=AsyncMock(return_value=True))),
+    )
+    get_awemes = AsyncMock()
+    monkeypatch.setattr(crawler, 'get_specified_awemes', get_awemes)
+    monkeypatch.setattr(session_store, 'restore', AsyncMock())
+
+    await crawler.start()
+
+    assert goto_kwargs.get('wait_until') == 'domcontentloaded'
+    assert goto_kwargs.get('timeout') == 30000
+    get_awemes.assert_awaited_once()

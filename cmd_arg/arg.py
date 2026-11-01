@@ -292,6 +292,13 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
                 show_default=True,
             ),
         ] = str(config.ENABLE_GET_MEDIA),
+        dy_request_mode: Annotated[
+            str,
+            typer.Option("--dy-request-mode", help="Douyin search/creator transport: browser (default) | api"),
+        ] = config.DY_REQUEST_MODE,
+        dy_manual_wait: Annotated[bool, typer.Option("--dy-manual-wait", help="Pause for manual Douyin login/verification in this terminal")] = False,
+        dy_max_requests: Annotated[int, typer.Option("--dy-max-requests", min=0, help="Maximum native Douyin collection requests (0=unlimited)")] = 0,
+        dy_max_request_count: Annotated[int, typer.Option("--dy-max-request-count", min=0, help="Abort native requests whose count exceeds this bound (0=unlimited)")] = 0,
         headless: Annotated[
             str,
             typer.Option(
@@ -426,6 +433,12 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         creator_id_list = [id.strip() for id in creator_id.split(",") if id.strip()] if creator_id else []
 
         # override global config
+        if dy_request_mode not in ("browser", "api"):
+            raise box_contract.BoxCliError("invalid_input", "--dy-request-mode must be browser or api")
+        config.DY_REQUEST_MODE = dy_request_mode
+        config.DY_MANUAL_WAIT = dy_manual_wait
+        config.DY_MAX_REQUESTS = dy_max_requests
+        config.DY_MAX_REQUEST_COUNT = dy_max_request_count
         config.PLATFORM = platform.value
         config.LOGIN_TYPE = lt.value
         config.CRAWLER_TYPE = crawler_type.value
@@ -442,6 +455,8 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         config.CRAWLER_MAX_NOTES_COUNT = crawler_max_notes_count
         config.MAX_CONCURRENCY_NUM = max_concurrency_num
         config.SAVE_DATA_PATH = save_data_path
+        if platform == PlatformEnum.DOUYIN and not save_data_path:
+            config.SAVE_DATA_PATH = os.path.expanduser('~/.mediacrawler/data')
         config.ENABLE_IP_PROXY = enable_ip_proxy_value
         config.IP_PROXY_POOL_COUNT = ip_proxy_pool_count
         config.IP_PROXY_PROVIDER_NAME = ip_proxy_provider_name
@@ -516,6 +531,20 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         else:
             _print_doctor_summary(result)
         return {"command": "doctor"}
+
+    @app.command(name="verify")
+    def verify(
+        platform: Annotated[PlatformEnum, typer.Option("--platform")] = PlatformEnum.DOUYIN,
+        keyword: Annotated[str, typer.Option("--keyword")] = "测试",
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> dict:
+        """Open the saved Douyin profile for manual verification; Enter saves and closes."""
+        if json_output:
+            box_contract.set_machine_mode(True)
+        if platform.value != "dy":
+            raise box_contract.BoxCliError("invalid_input", "verify only supports --platform dy")
+        config.PLATFORM = "dy"
+        return {"command": "verify", "keyword": keyword}
 
     @app.command(name="login")
     def login(

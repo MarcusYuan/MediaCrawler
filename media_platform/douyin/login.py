@@ -32,6 +32,8 @@ import config
 from base.base_crawler import AbstractLogin
 from cache.cache_factory import CacheFactory
 from tools import utils
+from tools.box_contract import BoxCliError
+from .login_state import has_login_session
 
 
 class DouYinLogin(AbstractLogin):
@@ -69,44 +71,26 @@ class DouYinLogin(AbstractLogin):
         else:
             raise ValueError("[DouYinLogin.begin] Invalid Login Type Currently only supported qrcode or phone or cookie ...")
 
-        # If the page redirects to the slider verification page, need to slide again
-        await asyncio.sleep(6)
-        current_page_title = await self.context_page.title()
-        if "验证码中间页" in current_page_title:
-            await self.check_page_display_slider(move_step=3, slider_level="hard")
-
-        # check login state
-        utils.logger.info(f"[DouYinLogin.begin] login finished then check login state ...")
+        # QR confirmation alone is not login completion. Keep polling the live
+        # browser while the user completes SMS/slider and the redirect sets cookies.
+        utils.logger.info("[DouYinLogin.begin] 等待登录跳转和会话 cookie（最多10分钟）；如出现短信/滑块，请在浏览器手动完成，不要关窗口。")
         try:
             await self.check_login_state()
+            # Do not announce success at the first transient login marker.
+            await asyncio.sleep(5)
+            await self.check_login_state()
         except RetryError:
-            utils.logger.info("[DouYinLogin.begin] login failed please confirm ...")
-            sys.exit()
-
-        # wait for redirect
-        wait_redirect_seconds = 5
-        utils.logger.info(f"[DouYinLogin.begin] Login successful then wait for {wait_redirect_seconds} seconds redirect ...")
-        await asyncio.sleep(wait_redirect_seconds)
+            raise BoxCliError(
+                "auth_required",
+                "登录未完成：没有同时检测到抖音会话 cookie 和登录标记；请重新扫码，"
+                "在浏览器手动完成短信/滑块验证并等待跳转，不要提前关闭窗口",
+            ) from None
+        utils.logger.info("[DouYinLogin.begin] 本地会话 cookie 和登录标记已就绪（尚未验证平台 API）")
 
     @retry(stop=stop_after_attempt(600), wait=wait_fixed(1), retry=retry_if_result(lambda value: value is False))
     async def check_login_state(self):
         """Check if the current login status is successful and return True otherwise return False"""
-        current_cookie = await self.browser_context.cookies()
-        _, cookie_dict = utils.convert_cookies(current_cookie)
-
-        for page in self.browser_context.pages:
-            try:
-                local_storage = await page.evaluate("() => window.localStorage")
-                if local_storage.get("HasUserLogin", "") == "1":
-                    return True
-            except Exception as e:
-                # utils.logger.warn(f"[DouYinLogin] check_login_state waring: {e}")
-                await asyncio.sleep(0.1)
-
-        if cookie_dict.get("LOGIN_STATUS") == "1":
-            return True
-
-        return False
+        return await has_login_session(self.browser_context, self.browser_context.pages)
 
     async def popup_login_dialog(self):
         """If the login dialog box does not pop up automatically, we will manually click the login button"""

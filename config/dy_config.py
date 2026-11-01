@@ -44,3 +44,12 @@ DY_CREATOR_ID_LIST = [
     "MS4wLjABAAAATJPY7LAlaa5X-c8uNdWkvz0jUGgpw4eeXIwu_8BhvqE"
     # ........................
 ]
+
+# Use the site SDK and native responses by default; api keeps legacy httpx mode.
+DY_REQUEST_MODE = "browser"
+
+# Human resumes explicitly in an interactive terminal; machine mode never reads stdin by default.
+DY_MANUAL_WAIT = False
+# Optional strict diagnostic budgets. Native signed requests exceeding the count are aborted.
+DY_MAX_REQUESTS = 0
+DY_MAX_REQUEST_COUNT = 0

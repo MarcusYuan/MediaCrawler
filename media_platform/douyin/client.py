@@ -19,6 +19,9 @@
 
 import asyncio
 import copy
+import random
+
+import config
 import json
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Dict, Union, Optional
@@ -38,6 +41,9 @@ if TYPE_CHECKING:
 from .exception import *
 from .field import *
 from .help import *
+from .login_state import has_login_session
+
+DOUYIN_ARGUS_HEADER_VALUE = "1"
 
 
 class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
@@ -55,6 +61,10 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         self.proxy = proxy
         self.timeout = timeout
         self.headers = headers
+        self.headers.setdefault("x-tt-argus", DOUYIN_ARGUS_HEADER_VALUE)
+        uifid = cookie_dict.get("UIFID") or cookie_dict.get("UIFID_TEMP", "")
+        if uifid:
+            self.headers.setdefault("uifid", uifid)
         self._host = "https://www.douyin.com"
         self.cookie_urls = [
             "https://douyin.com",
@@ -126,13 +136,45 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
         async with make_async_client(proxy=self.proxy) as client:
             response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # HTTP 200 does not imply business success (e.g. 2483 = login required).
+        context = f"Douyin HTTP {response.status_code} {urllib.parse.urlsplit(url).path}"
+        if response.status_code in (401, 429):
+            raise DataFetchError(
+                f"{context}: {'需要用户扫码' if response.status_code == 401 else '请求过于频繁，请暂停'}",
+                code="auth_required" if response.status_code == 401 else "rate_limited",
+            )
+        if not response.is_success:
+            raise DataFetchError(f"{context}: request rejected; pause and inspect the browser (possible gateway/risk control)")
         try:
-            if response.text == "" or response.text == "blocked":
-                utils.logger.error(f"request params incrr, response.text: {response.text}")
-                raise Exception("account blocked")
-            return response.json()
-        except Exception as e:
-            raise DataFetchError(f"{e}, {response.text}")
+            result = response.json()
+        except ValueError as exc:
+            raise DataFetchError(f"{context}: empty/blocked/non-JSON response ({len(response.content)} bytes); pause and inspect the browser") from exc
+        if not isinstance(result, dict):
+            raise DataFetchError(f"{context}: expected JSON object, got {type(result).__name__}")
+        self.check_verification(result)
+        status = result.get("status_code")
+        if status not in (None, 0, "0"):
+            message = str(result.get("status_msg") or result.get("message") or "unknown platform error")[:300]
+            auth_required = str(status) == "2483"
+            raise DataFetchError(
+                f"{context}: status_code={status}, status_msg={message}"
+                + ("; 需要用户扫码；运行 .venv/bin/python main.py login --platform dy --lt qrcode" if auth_required else "; pause; do not retry automatically"),
+                code="auth_required" if auth_required else "platform_response_error",
+            )
+        return result
+
+    @staticmethod
+    def check_verification(result):
+        # The marker can occur at the top level or inside business metadata.
+        def required(value):
+            if isinstance(value, dict):
+                return value.get("search_nil_type") == "verify_check" or any(required(v) for v in value.values())
+            return isinstance(value, list) and any(required(v) for v in value)
+        if required(result):
+            raise DataFetchError(
+                "抖音要求人工验证；采集已停止。运行 mediacrawler verify --platform dy，在保留的浏览器中完成验证后回终端按回车保存，再重跑原命令；交互采集可加 --dy-manual-wait",
+                code="verify_required",
+            )
 
     async def get(self, uri: str, params: Optional[Dict] = None, headers: Optional[Dict] = None):
         """
@@ -148,15 +190,9 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         return await self.request(method="POST", url=f"{self._host}{uri}", data=data, headers=headers)
 
     async def pong(self, browser_context: BrowserContext) -> bool:
-        local_storage = await self.playwright_page.evaluate("() => window.localStorage")
-        if local_storage.get("HasUserLogin", "") == "1":
-            return True
-
-        _, cookie_dict = await utils.convert_browser_context_cookies(
-            browser_context,
-            urls=self.cookie_urls,
+        return await has_login_session(
+            browser_context, browser_context.pages, urls=self.cookie_urls,
         )
-        return cookie_dict.get("LOGIN_STATUS") == "1"
 
     async def update_cookies(self, browser_context: BrowserContext, urls: Optional[list[str]] = None):
         cookie_str, cookie_dict = await utils.convert_browser_context_cookies(
@@ -165,6 +201,12 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         )
         self.headers["Cookie"] = cookie_str
         self.cookie_dict = cookie_dict
+        # Refresh the paired header too: UIFID_TEMP may become UIFID on login.
+        uifid = cookie_dict.get("UIFID") or cookie_dict.get("UIFID_TEMP", "")
+        if uifid:
+            self.headers["uifid"] = uifid
+        else:
+            self.headers.pop("uifid", None)
 
     async def search_info_by_keyword(
         self,
@@ -174,6 +216,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         sort_type: SearchSortType = SearchSortType.GENERAL,
         publish_time: PublishTimeType = PublishTimeType.UNLIMITED,
         search_id: str = "",
+        count: int = 10,
     ):
         """
         DouYin Web Search API
@@ -194,7 +237,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             'is_filter_search': '0',
             'from_group_id': '7378810571505847586',
             'offset': offset,
-            'count': '15',
+            'count': str(max(1, min(count, 10))),
             'need_filter_settings': '1',
             'list_type': 'multi',
             'search_id': search_id,
@@ -206,7 +249,11 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         referer_url = f"https://www.douyin.com/search/{keyword}?aid=f594bbd9-a0e2-4651-9319-ebe3cb6298c1&type=general"
         headers = copy.copy(self.headers)
         headers["Referer"] = urllib.parse.quote(referer_url, safe=':/')
-        return await self.get("/aweme/v1/web/general/search/single/", query_params, headers=headers)
+        result = await self.get("/aweme/v1/web/general/search/single/", query_params, headers=headers)
+        self.check_verification(result)
+        if not isinstance(result.get("data"), list):
+            raise DataFetchError("Douyin search returned missing/null/non-list data; session acceptance or response schema is invalid; pause and inspect the browser")
+        return result
 
     async def get_video_by_id(self, aweme_id: str) -> Any:
         """
@@ -324,7 +371,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
     async def get_user_info(self, sec_user_id: str):
         uri = "/aweme/v1/web/user/profile/other/"
         params = {
-            "sec_user_id": sec_user_id,
+            ("user_id" if sec_user_id.isdigit() else "sec_user_id"): sec_user_id,
             "publish_video_strategy_type": 2,
             "personal_center_strategy": 1,
         }
@@ -334,7 +381,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         uri = "/aweme/v1/web/aweme/post/"
         params = {
             "sec_user_id": sec_user_id,
-            "count": 18,
+            "count": min(10, max(1, config.CRAWLER_MAX_NOTES_COUNT)),
             "max_cursor": max_cursor,
             "locate_query": "false",
             "publish_video_strategy_type": 2,
@@ -345,15 +392,24 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         posts_has_more = 1
         max_cursor = ""
         result = []
-        while posts_has_more == 1:
+        while posts_has_more == 1 and len(result) < config.CRAWLER_MAX_NOTES_COUNT:
+            previous_cursor = max_cursor
             aweme_post_res = await self.get_user_aweme_posts(sec_user_id, max_cursor)
             posts_has_more = aweme_post_res.get("has_more", 0)
             max_cursor = aweme_post_res.get("max_cursor")
             aweme_list = aweme_post_res.get("aweme_list") if aweme_post_res.get("aweme_list") else []
             utils.logger.info(f"[DouYinClient.get_all_user_aweme_posts] get sec_user_id:{sec_user_id} video len : {len(aweme_list)}")
+            aweme_list = aweme_list[:max(0, config.CRAWLER_MAX_NOTES_COUNT - len(result))]
             if callback:
                 await callback(aweme_list)
             result.extend(aweme_list)
+            if len(result) >= config.CRAWLER_MAX_NOTES_COUNT:
+                break
+            if posts_has_more == 1:
+                if not max_cursor or max_cursor == previous_cursor:
+                    raise DataFetchError("Douyin creator pagination cursor did not advance")
+                interval = max(0, config.CRAWLER_MAX_SLEEP_SEC)
+                await asyncio.sleep(interval + random.uniform(0.5, 1.5))
         return result
 
     async def resolve_short_url(self, short_url: str) -> str:

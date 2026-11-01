@@ -24,6 +24,11 @@ from httpx import RequestError
 class DataFetchError(RequestError):
     """something error when fetch"""
 
+    def __init__(self, message: str, *, code: str = "platform_response_error", retryable: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
 
 class IPBlockError(RequestError):
     """fetch so fast that the server block us ip"""

@@ -44,6 +44,7 @@ class CDPBrowserManager:
         self.browser_context: Optional[BrowserContext] = None
         self.debug_port: Optional[int] = None
         self._cleanup_registered = False
+        self._douyin_owned = False
 
     def _register_cleanup_handlers(self):
         """
@@ -54,7 +55,7 @@ class CDPBrowserManager:
 
         def sync_cleanup():
             """Synchronous cleanup function for atexit"""
-            if self.launcher and self.launcher.browser_process:
+            if not getattr(self, "preserve_browser", False) and self.launcher and self.launcher.browser_process:
                 utils.logger.info("[CDPBrowserManager] atexit: Cleaning up browser process")
                 self.launcher.cleanup()
 
@@ -68,7 +69,7 @@ class CDPBrowserManager:
         def signal_handler(signum, frame):
             """Signal handler"""
             utils.logger.info(f"[CDPBrowserManager] Received signal {signum}, cleaning up browser process")
-            if self.launcher and self.launcher.browser_process:
+            if not getattr(self, "preserve_browser", False) and self.launcher and self.launcher.browser_process:
                 self.launcher.cleanup()
 
             if signum == signal.SIGINT:
@@ -263,6 +264,13 @@ class CDPBrowserManager:
             os.makedirs(user_data_dir, exist_ok=True)
             utils.logger.info(f"[CDPBrowserManager] User data directory: {user_data_dir}")
 
+        if config.PLATFORM == "dy" and config.SAVE_LOGIN_STATE:
+            from media_platform.douyin.session_store import profile_path
+            user_data_dir = str(profile_path())
+            os.makedirs(user_data_dir, exist_ok=True)
+            self._douyin_owned = True
+            utils.logger.info(f"[CDPBrowserManager] Canonical Douyin profile: {user_data_dir}")
+
         # Launch browser
         self.launcher.browser_process = self.launcher.launch_browser(
             browser_path=browser_path,
@@ -276,6 +284,9 @@ class CDPBrowserManager:
             self.debug_port, config.BROWSER_LAUNCH_TIMEOUT
         ):
             raise RuntimeError(f"Browser failed to start within {config.BROWSER_LAUNCH_TIMEOUT} seconds")
+
+        if self.launcher.browser_process.poll() is not None:
+            raise RuntimeError("Launched Chrome exited; refusing to connect to another instance")
 
         # Extra wait for CDP service to fully start
         await asyncio.sleep(1)
@@ -375,6 +386,8 @@ class CDPBrowserManager:
             browser_context = contexts[0]
             utils.logger.info("[CDPBrowserManager] Using existing browser context")
         else:
+            if self._douyin_owned:
+                raise RuntimeError("Douyin persistent default context missing; refusing incognito context")
             # Create new context
             context_options = {
                 "viewport": {"width": 1920, "height": 1080},
@@ -437,12 +450,26 @@ class CDPBrowserManager:
         return []
 
     async def cleanup(self, force: bool = False):
+        if getattr(self, "preserve_browser", False):
+            return
         """
         Cleanup resources
 
         Args:
             force: Whether to force cleanup browser process (ignoring AUTO_CLOSE_BROWSER config)
         """
+        if self._douyin_owned and self.browser is not None:
+            # browser.close() on connect_over_cdp only disconnects Playwright.
+            # Browser.close CDP command asks Chrome itself to flush and exit.
+            session = await self.browser.new_browser_cdp_session()
+            await session.send("Browser.close")
+            process = self.launcher.browser_process
+            if process is not None:
+                await asyncio.to_thread(process.wait, timeout=15)
+            self.launcher.browser_process = None
+            self.browser_context = None
+            self.browser = None
+            return
         try:
             # Close browser context
             if self.browser_context:
@@ -497,7 +524,7 @@ class CDPBrowserManager:
             elif force or config.AUTO_CLOSE_BROWSER:
                 # force=True means force close, ignoring AUTO_CLOSE_BROWSER config
                 # Used for handling abnormal exit or manual cleanup
-                if self.launcher and self.launcher.browser_process:
+                if not getattr(self, "preserve_browser", False) and self.launcher and self.launcher.browser_process:
                     self.launcher.cleanup()
                 else:
                     utils.logger.debug("[CDPBrowserManager] No browser process to cleanup")

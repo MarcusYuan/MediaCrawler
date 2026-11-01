@@ -190,10 +190,12 @@ def test_douyin_aweme_masks_user_info():
     assert len(fake.contents) == 1
     captured = fake.contents[0]
 
-    # 1. 禁用键不出现
-    _assert_no_forbidden(captured, "douyin_aweme")
-    # 2. 原始敏感值不泄漏到任何存储值
-    _assert_raw_values_absent(captured, raw_sensitive, "douyin_aweme")
+    # Public routing IDs are now deliberately retained for creator mode.
+    assert captured["sec_uid"] == aweme["author"]["sec_uid"]
+    assert captured["uid"] == raw_uid
+    non_routing = {k: v for k, v in captured.items() if k not in ("sec_uid", "uid", "creator_id", "creator_url")}
+    _assert_no_forbidden(non_routing, "douyin_aweme")
+    _assert_raw_values_absent(non_routing, raw_sensitive, "douyin_aweme")
     # 3. creator_hash 存在、≠原 uid、与 anonymize_user_id 一致
     assert captured.get("creator_hash")
     assert captured["creator_hash"] != raw_uid
@@ -281,6 +283,8 @@ def test_douyin_store_end_to_end_sqlite(monkeypatch):
     # ---- 2. DouyinAweme(**captured) 构造校验 ----
     # dict 多了已删列会 TypeError,少了非空必填列 SQLAlchemy 也会报错;
     # 此处证明 captured 的 key 与删列后 ORM 列完全对得上,不抛异常。
+    # SQL store filters file-only routing metadata before ORM construction.
+    captured = {k: v for k, v in captured.items() if k in DouyinAweme.__table__.columns}
     obj = DouyinAweme(**captured)
     assert obj.aweme_id == aweme["aweme_id"]
     assert obj.creator_hash == anonymize_user_id(raw_uid)

@@ -29,6 +29,8 @@
 本模块不依赖 config（避免与 cmd_arg 的加载顺序耦合），平台相关常量就地定义。
 """
 
+import csv
+import io
 import json
 import os
 import shutil
@@ -36,7 +38,7 @@ import sys
 
 from tools.app_paths import get_writable_root
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.5"
 
 SUPPORTED_PLATFORMS = ("xhs", "dy", "ks", "bili", "wb", "tieba", "zhihu")
 
@@ -47,6 +49,7 @@ EXIT_CODES = {
     "auth_required": 4,
     "rate_limited": 5,
     "timeout": 6,
+    "verify_required": 7,
     "cancelled": 130,
 }
 
@@ -96,6 +99,8 @@ def output_envelope(result=None, error: "BoxCliError | tuple | None" = None) -> 
             "ok": False,
             "error": {"code": code, "message": message, "retryable": retryable},
         }
+        if result is not None:
+            doc['result'] = result
     sys.stdout.write(json.dumps(doc, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -129,13 +134,13 @@ def _count_items(path: str, ext: str) -> int:
     """按存储格式统计文件内条数：jsonl 行数、csv 行数减表头、json 数组元素数。"""
     try:
         with open(path, "rb") as f:
-            content = f.read().decode("utf-8", errors="replace")
+            content = f.read().decode("utf-8-sig", errors="replace")
         if not content.strip():
             return 0
         if ext == "jsonl":
             return sum(1 for line in content.splitlines() if line.strip())
         if ext == "csv":
-            return max(sum(1 for line in content.splitlines() if line.strip()) - 1, 0)
+            return max(sum(1 for row in csv.reader(io.StringIO(content)) if row) - 1, 0)
         if ext == "json":
             data = json.loads(content)
             if isinstance(data, list):
@@ -149,7 +154,7 @@ def _count_items(path: str, ext: str) -> int:
 def snapshot_output_files(platform: str, crawler_type: str) -> dict:
     """爬取前对匹配的输出文件做条数快照，供结束后差分。"""
     snapshot: dict = {}
-    base = os.path.join(_output_root(), platform)
+    base = os.path.join(_output_root(), "douyin" if platform == "dy" else platform)
     if not os.path.isdir(base):
         return snapshot
     for ext in ("jsonl", "csv", "json"):
@@ -179,7 +184,7 @@ def diff_output_files(snapshot: dict) -> list:
 def collect_new_files(platform: str, crawler_type: str, snapshot: dict) -> list:
     """快照差分：既有文件算增量，本轮新建文件算全量。"""
     results = diff_output_files(snapshot)
-    base = os.path.join(_output_root(), platform)
+    base = os.path.join(_output_root(), "douyin" if platform == "dy" else platform)
     if os.path.isdir(base):
         for ext in ("jsonl", "csv", "json"):
             ext_dir = os.path.join(base, ext)
@@ -202,6 +207,10 @@ def collect_new_files(platform: str, crawler_type: str, snapshot: dict) -> list:
 def login_profile_paths(platform: str) -> list:
     """平台登录态 profile 的两个可能落点（Playwright 与 CDP 自启动模式）。"""
     import config
+
+    if platform == "dy":
+        from media_platform.douyin.session_store import profile_path
+        return [str(profile_path())]
 
     browser_data = os.path.join(get_writable_root(), "browser_data")
     suffix = config.USER_DATA_DIR % platform

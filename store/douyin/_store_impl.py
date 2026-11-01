@@ -97,6 +97,8 @@ class DouyinDbStoreImplement(AbstractStore):
         Args:
             content_item: content item dict
         """
+        # File stores retain routing metadata; existing SQL schemas have no such columns.
+        content_item = {k: v for k, v in content_item.items() if k in DouyinAweme.__table__.columns}
         aweme_id = content_item.get("aweme_id")
         async with get_session() as session:
             result = await session.execute(select(DouyinAweme).where(DouyinAweme.aweme_id == aweme_id))

@@ -37,6 +37,7 @@ from media_downloader import MediaDownloader
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
 from tools import utils
+from tools.box_contract import BoxCliError
 from tools.app_paths import get_writable_root, resolve_resource
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
@@ -47,6 +48,7 @@ from .exception import DataFetchError
 from .field import PublishTimeType
 from .help import parse_video_info_from_url, parse_creator_info_from_url
 from .login import DouYinLogin
+from . import session_store
 
 
 class DouYinCrawler(AbstractCrawler):
@@ -67,8 +69,64 @@ class DouYinCrawler(AbstractCrawler):
         self.cdp_manager = None
         self.ip_proxy_pool = None  # Proxy IP pool for automatic proxy refresh
         self._media_downloader: Optional[MediaDownloader] = None
+        self.browser_runtime = None
+
+    async def _manual_handoff(self, error):
+        import sys
+        if not config.DY_MANUAL_WAIT or not sys.stdin.isatty():
+            return False
+        print(f"{error}\n采集已暂停。请在当前抖音 Chrome 中手动处理；完成后回此终端按回车继续，输入 q 停止。", file=sys.stderr)
+        try:
+            answer = await asyncio.to_thread(input)
+        except EOFError:
+            return False
+        if answer.strip().lower() == 'q':
+            return False
+        if not await self.dy_client.pong(self.browser_context):
+            raise DataFetchError('人工处理后仍缺少有效登录标记和会话 Cookie；已停止', code='auth_required')
+        await session_store.save(self.browser_context)
+        await self.dy_client.update_cookies(self.browser_context)
+        return True
+
+    async def _browser_collect(self, kind, identity):
+        from .browser import DouyinBrowserCollector
+        collector = DouyinBrowserCollector(
+            self.context_page, max_requests=config.DY_MAX_REQUESTS,
+            max_request_count=config.DY_MAX_REQUEST_COUNT,
+            handoff=self._manual_handoff,
+        )
+        try:
+            async for batch in collector.collect(
+                kind, identity, config.CRAWLER_MAX_NOTES_COUNT,
+                publish_time=config.PUBLISH_TIME_TYPE,
+                start_page=max(1, config.START_PAGE) if kind == "search" else 1,
+            ):
+                for aweme in batch:
+                    await douyin_store.update_douyin_aweme(aweme_item=aweme)
+                    await self.download_media(aweme_item=aweme)
+                await self.batch_get_note_comments([a["aweme_id"] for a in batch])
+            await session_store.save(self.browser_context)
+        except DataFetchError:
+            self.preserve_browser = True
+            if self.cdp_manager:
+                self.cdp_manager.preserve_browser = True
+            utils.logger.error("抖音采集已停止；保留浏览器窗口供人工检查/验证，不会自动重试或回退 API")
+            raise
 
     async def start(self) -> None:
+        try:
+            await self._start()
+        finally:
+            if self.browser_runtime:
+                self.browser_runtime.release()
+
+    async def _start(self) -> None:
+        if config.DY_REQUEST_MODE == "browser" and config.CRAWLER_TYPE in ("search", "creator"):
+            # CDP Chrome survives Playwright disconnection on an actionable error.
+            config.ENABLE_CDP_MODE = True
+            config.HEADLESS = config.CDP_HEADLESS = False
+            if not config.SAVE_DATA_PATH:
+                config.SAVE_DATA_PATH = os.path.expanduser('~/.mediacrawler/data')
         playwright_proxy_format, httpx_proxy_format = None, None
         if config.ENABLE_IP_PROXY:
             self.ip_proxy_pool = await create_ip_pool(config.IP_PROXY_POOL_COUNT, enable_validate_ip=True)
@@ -98,24 +156,45 @@ class DouYinCrawler(AbstractCrawler):
                 # stealth.min.js is a js script to prevent the website from detecting the crawler.
                 await self.browser_context.add_init_script(path=resolve_resource("libs/stealth.min.js"))
 
-            self.context_page = await self.browser_context.new_page()
-            await self.context_page.goto(self.index_url)
+            await session_store.restore(self.browser_context)
+            pages = getattr(self.browser_context, 'pages', [])
+            self.context_page = next((p for p in pages if p.url.startswith('https://www.douyin.com/')), None)
+            if self.context_page is None:
+                self.context_page = await self.browser_context.new_page()
+                await self.context_page.goto(self.index_url)
+            if hasattr(self.context_page, 'bring_to_front'):
+                await self.context_page.bring_to_front()
 
             self.dy_client = await self.create_douyin_client(httpx_proxy_format)
             if not await self.dy_client.pong(browser_context=self.browser_context):
-                login_obj = DouYinLogin(
-                    login_type=config.LOGIN_TYPE,
-                    login_phone="",  # you phone number
-                    browser_context=self.browser_context,
-                    context_page=self.context_page,
-                    cookie_str=config.COOKIES,
-                )
-                await login_obj.begin()
+                if config.CRAWLER_TYPE != "login":
+                    error = DataFetchError('抖音需要登录；请在当前专用 Chrome 中手动登录，或运行 mediacrawler login --platform dy', code='auth_required')
+                    if not await self._manual_handoff(error):
+                        raise error
+                if config.CRAWLER_TYPE == "login":
+                    login_obj = DouYinLogin(
+                        login_type=config.LOGIN_TYPE,
+                        login_phone="",  # you phone number
+                        browser_context=self.browser_context,
+                        context_page=self.context_page,
+                        cookie_str=config.COOKIES,
+                    )
+                    await login_obj.begin()
                 await self.dy_client.update_cookies(
                     browser_context=self.browser_context,
                     urls=self.cookie_urls,
                 )
             crawler_type_var.set(config.CRAWLER_TYPE)
+            if config.CRAWLER_TYPE == "login":
+                # pong needs a live page/context; start() disconnects on return.
+                self.login_verified = await self.dy_client.pong(
+                    browser_context=self.browser_context,
+                )
+                if self.login_verified:
+                    if self.browser_runtime:
+                        await session_store.save(self.browser_context)
+                    else:
+                        await session_store.finish_login(self.browser_context, self.close)
             if config.CRAWLER_TYPE == "search":
                 # Search for notes and retrieve their comment information.
                 await self.search()
@@ -130,58 +209,63 @@ class DouYinCrawler(AbstractCrawler):
 
     async def search(self) -> None:
         utils.logger.info("[DouYinCrawler.search] Begin search douyin keywords")
-        dy_limit_count = 10  # douyin limit page fixed value
-        if config.CRAWLER_MAX_NOTES_COUNT < dy_limit_count:
-            config.CRAWLER_MAX_NOTES_COUNT = dy_limit_count
-        start_page = config.START_PAGE  # start page number
+        if config.DY_REQUEST_MODE == "browser":
+            for keyword in config.KEYWORDS.split(","):
+                source_keyword_var.set(keyword)
+                await self._browser_collect("search", keyword)
+            return
+        dy_limit_count = 10
+        start_page = max(1, config.START_PAGE)
+        max_count = config.CRAWLER_MAX_NOTES_COUNT
+        if max_count < 1:
+            raise BoxCliError("invalid_input", "crawler_max_notes_count must be positive")
         for keyword in config.KEYWORDS.split(","):
             source_keyword_var.set(keyword)
-            utils.logger.info(f"[DouYinCrawler.search] Current keyword: {keyword}")
             aweme_list: List[str] = []
-            page = 0
+            page = start_page
             dy_search_id = ""
-            while (page - start_page + 1) * dy_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
-                if page < start_page:
-                    utils.logger.info(f"[DouYinCrawler.search] Skip {page}")
-                    page += 1
-                    continue
-                try:
-                    utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page}")
-                    posts_res = await self.dy_client.search_info_by_keyword(
-                        keyword=keyword,
-                        offset=page * dy_limit_count - dy_limit_count,
-                        publish_time=PublishTimeType(config.PUBLISH_TIME_TYPE),
-                        search_id=dy_search_id,
-                    )
-                    if posts_res.get("data") is None or posts_res.get("data") == []:
-                        utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page} is empty,{posts_res.get('data')}`")
-                        break
-                except DataFetchError:
-                    utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed")
+            while len(aweme_list) < max_count:
+                posts_res = await self.dy_client.search_info_by_keyword(
+                    keyword=keyword,
+                    offset=(page - 1) * dy_limit_count,
+                    publish_time=PublishTimeType(config.PUBLISH_TIME_TYPE),
+                    search_id=dy_search_id,
+                    count=min(dy_limit_count, max_count - len(aweme_list)),
+                )
+                posts = posts_res.get("data")
+                if not isinstance(posts, list):
+                    raise DataFetchError("Douyin search returned missing/null/non-list data")
+                if not posts:
+                    if not aweme_list:
+                        raise DataFetchError("Douyin search returned empty data on the first requested page", code="empty_data")
                     break
-
-                page += 1
-                if "data" not in posts_res:
-                    utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed，账号也许被风控了。")
-                    break
-                dy_search_id = posts_res.get("extra", {}).get("logid", "")
+                dy_search_id = (posts_res.get("extra") or {}).get("logid", "")
                 page_aweme_list = []
-                for post_item in posts_res.get("data"):
-                    try:
-                        aweme_info: Dict = (post_item.get("aweme_info") or post_item.get("aweme_mix_info", {}).get("mix_items")[0])
-                    except TypeError:
+                for post_item in posts:
+                    if not isinstance(post_item, dict):
                         continue
-                    aweme_list.append(aweme_info.get("aweme_id", ""))
-                    page_aweme_list.append(aweme_info.get("aweme_id", ""))
+                    aweme_info = post_item.get("aweme_info")
+                    if not aweme_info:
+                        mix_items = (post_item.get("aweme_mix_info") or {}).get("mix_items") or []
+                        aweme_info = mix_items[0] if mix_items else None
+                    if not isinstance(aweme_info, dict) or not aweme_info.get("aweme_id"):
+                        continue
+                    aweme_id = aweme_info["aweme_id"]
+                    if aweme_id in aweme_list:
+                        continue
+                    aweme_list.append(aweme_id)
+                    page_aweme_list.append(aweme_id)
                     await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
                     await self.download_media(aweme_item=aweme_info)
-                
-                # Batch get note comments for the current page
+                    if len(aweme_list) >= max_count:
+                        break
+                if not page_aweme_list:
+                    raise DataFetchError("Douyin search returned no usable new aweme records; possible response schema change")
                 await self.batch_get_note_comments(page_aweme_list)
-
-                # Sleep after each page navigation
+                if len(aweme_list) >= max_count or not posts_res.get("has_more", False):
+                    break
+                page += 1
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
-                utils.logger.info(f"[DouYinCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
             utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
 
     async def get_specified_awemes(self):
@@ -276,6 +360,12 @@ class DouYinCrawler(AbstractCrawler):
         Get the information and videos of the specified creator from URLs or IDs
         """
         utils.logger.info("[DouYinCrawler.get_creators_and_videos] Begin get douyin creators")
+        if config.DY_REQUEST_MODE == "browser":
+            for creator_url in config.DY_CREATOR_ID_LIST:
+                identity = parse_creator_info_from_url(creator_url).sec_user_id
+                # Native aweme/post already contains full works; no detail API fan-out.
+                await self._browser_collect("creator", identity)
+            return
         utils.logger.info("[DouYinCrawler.get_creators_and_videos] Parsing creator URLs...")
 
         for creator_url in config.DY_CREATOR_ID_LIST:
@@ -288,6 +378,10 @@ class DouYinCrawler(AbstractCrawler):
                 continue
 
             creator_info: Dict = await self.dy_client.get_user_info(user_id)
+            if user_id.isdigit():
+                user_id = (creator_info.get("user") or {}).get("sec_uid") or (creator_info.get("user") or {}).get("sec_user_id")
+                if not user_id:
+                    raise DataFetchError("Creator uid could not be resolved to sec_uid; use a creator homepage URL")
             if creator_info:
                 await douyin_store.save_creator(user_id, creator=creator_info)
 
@@ -341,7 +435,7 @@ class DouYinCrawler(AbstractCrawler):
     ) -> BrowserContext:
         """Launch browser and create browser context"""
         if config.SAVE_LOGIN_STATE:
-            user_data_dir = os.path.join(get_writable_root(), "browser_data", config.USER_DATA_DIR % config.PLATFORM)  # type: ignore
+            user_data_dir = str(session_store.profile_path())
             browser_context = await chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 accept_downloads=True,
@@ -370,6 +464,12 @@ class DouYinCrawler(AbstractCrawler):
         使用CDP模式启动浏览器
         """
         try:
+            if config.DY_REQUEST_MODE == 'browser' and config.CRAWLER_TYPE in ('search', 'creator', 'verify', 'login'):
+                from .runtime import DouyinBrowserRuntime
+                self.browser_runtime = DouyinBrowserRuntime()
+                self.cdp_manager = await self.browser_runtime.connect(playwright)
+                self.preserve_browser = True
+                return self.cdp_manager.browser_context
             self.cdp_manager = CDPBrowserManager()
             browser_context = await self.cdp_manager.launch_and_connect(
                 playwright=playwright,
@@ -388,6 +488,8 @@ class DouYinCrawler(AbstractCrawler):
             return browser_context
 
         except Exception as e:
+            if config.CRAWLER_TYPE in ("login", "verify") or config.DY_REQUEST_MODE == "browser":
+                raise  # Never report a fallback/incognito login as persisted.
             utils.logger.error(f"[DouYinCrawler] CDP模式启动失败，回退到标准模式: {e}")
             # Fall back to standard mode
             chromium = playwright.chromium

@@ -133,6 +133,8 @@ class TestLoginProfiles:
         assert any(p.endswith("cdp_xhs_user_data_dir") for p in paths)
 
     def test_has_login_profile_requires_default_dir(self, tmp_path, monkeypatch):
+        # Douyin now has a cwd/frozen-independent home; isolate the real profile.
+        monkeypatch.setattr("media_platform.douyin.session_store.Path.home", lambda: tmp_path)
         monkeypatch.setattr(box_contract, "get_writable_root", lambda: str(tmp_path))
         plain, cdp = box_contract.login_profile_paths("xhs")
         os.makedirs(os.path.join(cdp, "Default"))

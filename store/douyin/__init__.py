@@ -91,11 +91,15 @@ def _extract_music_download_url(aweme_detail: Dict) -> str:
     return music_url
 
 
+from media_platform.douyin.author import extract_author_identity
+
+
 async def update_douyin_aweme(aweme_item: Dict):
     aweme_id = aweme_item.get("aweme_id")
-    user_info = aweme_item.get("author", {})
+    user_info = aweme_item.get("author") or {}
     interact_info = aweme_item.get("statistics", {})
     save_content_item = {
+        **extract_author_identity(aweme_item),
         "aweme_id": aweme_id,
         "aweme_type": str(aweme_item.get("aweme_type")),
         "title": aweme_item.get("desc", ""),

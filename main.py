@@ -46,6 +46,7 @@ from database import db
 from base.base_crawler import AbstractCrawler
 from media_platform.bilibili import BilibiliCrawler
 from media_platform.douyin import DouYinCrawler
+from media_platform.douyin.exception import DataFetchError as DouyinDataFetchError
 from media_platform.kuaishou import KuaishouCrawler
 from media_platform.tieba import TieBaCrawler
 from media_platform.weibo import WeiboCrawler
@@ -116,6 +117,9 @@ async def main() -> None:
         command = args.get("command")
         if command == "doctor":
             return  # doctor 已在子命令内完成检查与输出
+        if command == "verify":
+            await _run_verify(args)
+            return
         if command == "login":
             await _run_login(args)
             return
@@ -143,6 +147,47 @@ async def main() -> None:
     # Generate wordcloud after crawling is complete
     # Only for JSON save mode
     await _generate_wordcloud_if_needed()
+
+
+async def _run_verify(args: dict) -> None:
+    """Only explicitly invoked by the user. No API probes or automated verification."""
+    from playwright.async_api import async_playwright
+    from media_platform.douyin import session_store
+    from media_platform.douyin.login_state import has_login_session
+
+    global crawler
+    config.PLATFORM = "dy"
+    config.CRAWLER_TYPE = "verify"
+    config.ENABLE_CDP_MODE = True
+    config.CDP_CONNECT_EXISTING = False
+    config.SAVE_LOGIN_STATE = True
+    config.AUTO_CLOSE_BROWSER = True
+    config.HEADLESS = config.CDP_HEADLESS = False
+    config.DY_REQUEST_MODE = 'browser'
+    crawler = DouYinCrawler()
+    try:
+        async with async_playwright() as playwright:
+            crawler.browser_context = await crawler.launch_browser_with_cdp(playwright, None, None, headless=False)
+            await session_store.restore(crawler.browser_context)
+            page = next((p for p in crawler.browser_context.pages if p.url.startswith('https://www.douyin.com/')), None)
+            if page is None:
+                page = await crawler.browser_context.new_page()
+                await page.goto('https://www.douyin.com/')
+            await page.bring_to_front()
+            print("已保留当前抖音页面。请手动完成登录或验证；完成后回此终端按回车保存 Cookie，Chrome 将继续保持打开。", file=sys.stderr)
+            try:
+                await asyncio.to_thread(input)
+            except EOFError:
+                raise box_contract.BoxCliError("invalid_input", "verify 需要交互终端输入；请在终端运行") from None
+            if not await has_login_session(crawler.browser_context, crawler.browser_context.pages):
+                raise box_contract.BoxCliError('auth_required', '未检测到完整抖音登录状态；浏览器已保留，请完成登录')
+            await session_store.save(crawler.browser_context)
+    finally:
+        if crawler.browser_runtime:
+            crawler.browser_runtime.release()
+    if box_contract.MACHINE_MODE:
+        box_contract.output_envelope(result={"platform": "dy", "cookies_saved": True,
+            "profile": str(session_store.profile_path()), "verification_method": "manual_browser"})
 
 
 async def _run_login(args: dict) -> None:
@@ -176,7 +221,8 @@ async def _run_login(args: dict) -> None:
         )
         raise exc  # pragma: no cover - fail_exit 必然抛出，此行仅为类型完整
 
-    # 登录完成以"平台 API 接受会话"为准：扫码成功只代表拿到 cookie，
+    # 除抖音只提供本地登录标记检查外，登录以"平台 API 接受会话"为准：
+    # 扫码成功只代表拿到 cookie，
     # 全新设备指纹可能还差滑块/验证激活。轮询期间浏览器窗口保持打开，
     # 如窗口中出现滑块验证，请当场完成。
     # 注意不能按 "attr.endswith('_client')" 直接取第一个：create_xxx_client
@@ -187,8 +233,10 @@ async def _run_login(args: dict) -> None:
         if attr.endswith("_client") and hasattr(value, "pong"):
             client = value
             break
-    api_verified = False
-    if client is not None:
+    # Douyin checks its live browser context before start() disconnects it.
+    # Its pong signature requires browser_context, unlike the other clients.
+    api_verified = getattr(crawler, "login_verified", False)
+    if client is not None and config.PLATFORM != "dy":
         box_contract.emit_line("Waiting for the platform API to accept the session (up to 90s)...")
         for _ in range(30):
             api_verified = await client.pong()
@@ -199,12 +247,12 @@ async def _run_login(args: dict) -> None:
     if not api_verified:
         box_contract.fail_exit(
             "auth_required",
-            "login cookies saved but the platform API has not accepted this session; "
+            "login verification did not pass (session cookies may be missing); "
             "re-run login and complete any verification shown in the browser window",
             retryable=True,
         )
 
-    # 正常收尾由 app_runner 的 async_cleanup 完成（优雅关浏览器，确保 cookie 落盘）
+    # 抖音在 Playwright 连接有效时导出 cookie；常驻 Chrome 保持打开供后续任务复用。
     if box_contract.MACHINE_MODE:
         profiles = [
             os.path.abspath(p)
@@ -215,7 +263,11 @@ async def _run_login(args: dict) -> None:
             result={
                 "platform": config.PLATFORM,
                 "login_profiles": profiles,
-                "api_verified": api_verified,
+                # Douyin pong checks local login markers, not a remote API.
+                "api_verified": api_verified if config.PLATFORM != "dy" else None,
+                **({"login_verified": api_verified,
+                    "verification_method": "live_browser_login_markers"}
+                   if config.PLATFORM == "dy" else {}),
             }
         )
 
@@ -230,10 +282,10 @@ async def _run_crawl_json() -> None:
     # （注：小红书对新生 profile 的会话不跨浏览器重启生效，自建 profile 仅在
     # 登录当次会话可靠，故不强制 CDP_CONNECT_EXISTING=False，保持上游默认）
     config.LOGIN_TYPE = "cookie"
-    if not (
-        box_contract.existing_browser_reachable()
-        or box_contract.has_login_profile(config.PLATFORM)
-    ):
+    usable_state = box_contract.has_login_profile(config.PLATFORM)
+    if config.PLATFORM != 'dy':
+        usable_state = usable_state or box_contract.existing_browser_reachable()
+    if not usable_state:
         box_contract.fail_exit(
             "auth_required",
             f"no usable login state for platform '{config.PLATFORM}'; start Chrome with "
@@ -245,6 +297,16 @@ async def _run_crawl_json() -> None:
         await db.init_db(config.SAVE_DATA_OPTION)
 
     snapshot = box_contract.snapshot_output_files(config.PLATFORM, config.CRAWLER_TYPE)
+
+    def fail_douyin(code, message, retryable=False):
+        outputs = box_contract.collect_new_files(config.PLATFORM, config.CRAWLER_TYPE, snapshot)
+        box_contract.output_envelope(result={
+            'platform': config.PLATFORM, 'crawler_type': config.CRAWLER_TYPE,
+            'outputs': outputs, 'total_items_added': sum(o['items_added'] for o in outputs),
+            'completed': False, 'browser_kept_open': getattr(crawler, 'preserve_browser', False),
+        }, error=(code, message, retryable))
+        box_contract.fail_exit(code, message, retryable)
+
     try:
         crawler = CrawlerFactory.create_crawler(platform=config.PLATFORM)
         await crawler.start()
@@ -258,7 +320,11 @@ async def _run_crawl_json() -> None:
             retryable=True,
         )
     except box_contract.BoxCliError as exc:
+        if config.PLATFORM == 'dy':
+            fail_douyin(exc.code, exc.message, exc.retryable)
         box_contract.fail_exit(exc.code, exc.message, exc.retryable)
+    except DouyinDataFetchError as exc:
+        fail_douyin(exc.code, str(exc), exc.retryable)
     except Exception as exc:  # 机器模式下不裸抛 traceback，统一转失败 envelope
         if type(exc).__name__ == "RetryError":
             # pong 失败→空 cookie 空转登录→请求被拒的典型链条：会话未被平台接受
@@ -285,7 +351,7 @@ async def _run_crawl_json() -> None:
 
 async def async_cleanup() -> None:
     global crawler
-    if crawler:
+    if crawler and not getattr(crawler, "preserve_browser", False):
         if getattr(crawler, "cdp_manager", None):
             try:
                 await crawler.cdp_manager.cleanup(force=True)
@@ -315,6 +381,8 @@ if __name__ == "__main__":
         cdp_manager = getattr(c, "cdp_manager", None)
         launcher = getattr(cdp_manager, "launcher", None)
         if not launcher:
+            return
+        if getattr(c, 'preserve_browser', False):
             return
         try:
             launcher.cleanup()

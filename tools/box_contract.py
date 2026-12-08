@@ -38,7 +38,7 @@ import sys
 
 from tools.app_paths import get_writable_root
 
-APP_VERSION = "0.1.5"
+APP_VERSION = "0.1.6"
 
 SUPPORTED_PLATFORMS = ("xhs", "dy", "ks", "bili", "wb", "tieba", "zhihu")
 

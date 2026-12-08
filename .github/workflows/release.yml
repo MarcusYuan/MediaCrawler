@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source tag or commit to package (defaults to the selected branch)
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -27,6 +32,8 @@ jobs:
             target: windows-x64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -36,7 +43,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt nuitka zstandard
+          # w3lib 2.6 uses dynamic frostwork imports that are missing from the onefile binary.
+          pip install -r requirements.txt nuitka zstandard "w3lib==2.4.1"
 
       - name: Install ccache (non-Windows)
         if: runner.os != 'Windows'
